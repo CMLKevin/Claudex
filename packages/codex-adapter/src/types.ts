@@ -45,10 +45,48 @@ export type DynamicToolResult = {
   >;
 };
 
+export type AdapterApprovalMode = "never" | "ask" | "always";
+
+export type AdapterSandboxMode = "danger-full-access" | "workspace-write" | "read-only";
+
+export type AdapterUserInputRequest = {
+  method: "item/tool/requestUserInput";
+  params: unknown;
+  threadId?: string;
+  turnId?: string;
+};
+
+export type AdapterApprovalRequest = {
+  method:
+    | "item/commandExecution/requestApproval"
+    | "item/fileChange/requestApproval"
+    | "execCommandApproval"
+    | "applyPatchApproval";
+  params: unknown;
+  threadId?: string;
+  turnId?: string;
+};
+
+export type AdapterApprovalResponse = {
+  decision: string;
+  [key: string]: unknown;
+};
+
 export type RunTurnOptions = {
   prompt: string;
   dynamicTools?: CodexDynamicToolSpec[];
-  captureFirstToolCall?: boolean;
+  captureToolCalls?: boolean;
+  maxCapturedToolCalls?: number;
+  approvalMode?: AdapterApprovalMode;
+  sandboxMode?: AdapterSandboxMode;
+  outputSchema?: unknown;
+  summary?: string | null;
+  collaborationMode?: unknown;
+  abortSignal?: AbortSignal;
+  defaultUserInputAnswers?: Record<string, string>;
+  onRequestUserInput?: (request: AdapterUserInputRequest) => Promise<Record<string, string>>;
+  onApprovalRequest?: (request: AdapterApprovalRequest) => Promise<AdapterApprovalResponse | null>;
+  shouldCaptureToolCall?: (call: DynamicToolCall) => boolean;
   onDynamicToolCall?: (call: DynamicToolCall) => Promise<DynamicToolResult>;
   onTextDelta?: (delta: string) => void;
 };
@@ -57,7 +95,7 @@ export type RunTurnResult = {
   threadId: string;
   turnId: string;
   text: string;
-  capturedToolCall?: DynamicToolCall;
+  capturedToolCalls: DynamicToolCall[];
   rawItems: unknown[];
 };
 
@@ -70,9 +108,14 @@ export type AdapterLogger = {
 
 export type CodexAdapterOptions = {
   codexBin?: string;
+  appServerArgs?: string[];
   cwd?: string;
   model?: string;
   reasoningEffort?: CodexReasoningEffort;
   logger?: AdapterLogger;
   requestTimeoutMs?: number;
+  maxConcurrentTurns?: number;
+  approvalMode?: AdapterApprovalMode;
+  sandboxMode?: AdapterSandboxMode;
+  defaultUserInputAnswers?: Record<string, string>;
 };

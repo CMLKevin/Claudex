@@ -30,11 +30,55 @@ export const AnthropicMessageSchema = z.object({
   content: z.union([z.string(), z.array(AnthropicContentBlockSchema)]),
 });
 
-export const AnthropicToolSchema = z.object({
+export const AnthropicClientToolSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
   input_schema: z.unknown(),
-});
+}).passthrough();
+
+export const AnthropicServerToolSchema = z.object({
+  type: z.string(),
+  name: z.string().optional(),
+}).passthrough();
+
+export const AnthropicToolSchema = z.union([AnthropicClientToolSchema, AnthropicServerToolSchema]);
+
+export const AnthropicToolChoiceObjectSchema = z.union([
+  z.object({
+    type: z.literal("auto"),
+    disable_parallel_tool_use: z.boolean().optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal("any"),
+    disable_parallel_tool_use: z.boolean().optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal("none"),
+    disable_parallel_tool_use: z.boolean().optional(),
+  }).passthrough(),
+  z.object({
+    type: z.literal("tool"),
+    name: z.string(),
+    disable_parallel_tool_use: z.boolean().optional(),
+  }).passthrough(),
+]);
+
+export const AnthropicToolChoiceSchema = z.union([
+  z.literal("auto"),
+  z.literal("any"),
+  z.literal("none"),
+  AnthropicToolChoiceObjectSchema,
+]);
+
+export const AnthropicOutputConfigSchema = z
+  .object({
+    type: z.string().optional(),
+    name: z.string().optional(),
+    strict: z.boolean().optional(),
+    schema: z.unknown().optional(),
+    json_schema: z.unknown().optional(),
+  })
+  .passthrough();
 
 export const AnthropicMessagesRequestSchema = z.object({
   model: z.string(),
@@ -42,6 +86,16 @@ export const AnthropicMessagesRequestSchema = z.object({
   system: z.union([z.string(), z.array(z.unknown())]).optional(),
   messages: z.array(AnthropicMessageSchema),
   tools: z.array(AnthropicToolSchema).optional(),
+  tool_choice: AnthropicToolChoiceSchema.optional(),
+  disable_parallel_tool_use: z.boolean().optional(),
+  stop_sequences: z.array(z.string()).optional(),
+  thinking: z.unknown().optional(),
+  temperature: z.number().min(0).max(1).optional(),
+  top_p: z.number().min(0).max(1).optional(),
+  top_k: z.number().int().positive().optional(),
+  output_config: AnthropicOutputConfigSchema.optional(),
+  response_format: AnthropicOutputConfigSchema.optional(),
+  output_schema: z.unknown().optional(),
   stream: z.boolean().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
@@ -51,10 +105,22 @@ export type AnthropicToolUseBlock = z.infer<typeof AnthropicToolUseBlockSchema>;
 export type AnthropicToolResultBlock = z.infer<typeof AnthropicToolResultBlockSchema>;
 export type AnthropicContentBlock = z.infer<typeof AnthropicContentBlockSchema>;
 export type AnthropicMessage = z.infer<typeof AnthropicMessageSchema>;
+export type AnthropicClientTool = z.infer<typeof AnthropicClientToolSchema>;
+export type AnthropicServerTool = z.infer<typeof AnthropicServerToolSchema>;
 export type AnthropicTool = z.infer<typeof AnthropicToolSchema>;
+export type AnthropicToolChoice = z.infer<typeof AnthropicToolChoiceSchema>;
+export type AnthropicOutputConfig = z.infer<typeof AnthropicOutputConfigSchema>;
 export type AnthropicMessagesRequest = z.infer<typeof AnthropicMessagesRequestSchema>;
 
-export type AnthropicStopReason = "end_turn" | "tool_use" | "max_tokens" | "stop_sequence" | "error";
+export type AnthropicStopReason =
+  | "end_turn"
+  | "tool_use"
+  | "max_tokens"
+  | "stop_sequence"
+  | "pause_turn"
+  | "refusal"
+  | "model_context_window_exceeded"
+  | "error";
 
 export type AnthropicMessagesResponse = {
   id: string;
@@ -78,6 +144,25 @@ export type AnthropicErrorResponse = {
   };
 };
 
+function safeStructuredString(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function renderContentBlock(prefix: string, block: AnthropicContentBlock): string {
+  if (block.type === "text") {
+    return `${prefix}: ${block.text}`;
+  }
+  if (block.type === "tool_result") {
+    const content = typeof block.content === "string" ? block.content : safeStructuredString(block.content);
+    return `${prefix} <tool_result id="${block.tool_use_id}" is_error="${Boolean(block.is_error)}">${content}</tool_result>`;
+  }
+  return `${prefix} <tool_use id="${block.id}" name="${block.name}">${safeStructuredString(block.input)}</tool_use>`;
+}
+
 export function toAnthropicInputText(message: AnthropicMessage): string {
   const parts: string[] = [];
   const prefix = message.role === "user" ? "User" : "Assistant";
@@ -88,18 +173,7 @@ export function toAnthropicInputText(message: AnthropicMessage): string {
   }
 
   for (const block of message.content) {
-    if (block.type === "text") {
-      parts.push(`${prefix}: ${block.text}`);
-      continue;
-    }
-    if (block.type === "tool_result") {
-      const content = typeof block.content === "string" ? block.content : JSON.stringify(block.content);
-      parts.push(`${prefix} tool_result (${block.tool_use_id}): ${content}`);
-      continue;
-    }
-    if (block.type === "tool_use") {
-      parts.push(`${prefix} tool_use (${block.name}, ${block.id}): ${JSON.stringify(block.input)}`);
-    }
+    parts.push(renderContentBlock(prefix, block));
   }
 
   return parts.join("\n");
@@ -112,6 +186,8 @@ export function anthropicConversationToPrompt(
   const lines: string[] = [];
   if (typeof system === "string" && system.trim().length > 0) {
     lines.push(`System: ${system}`);
+  } else if (Array.isArray(system) && system.length > 0) {
+    lines.push(`System: ${JSON.stringify(system)}`);
   }
 
   for (const msg of messages) {
@@ -122,6 +198,40 @@ export function anthropicConversationToPrompt(
   }
 
   return lines.join("\n\n");
+}
+
+function outputConfigToSchema(outputConfig: AnthropicOutputConfig | undefined): unknown | null {
+  if (!outputConfig) {
+    return null;
+  }
+  if (outputConfig.schema !== undefined) {
+    return outputConfig.schema;
+  }
+  if (outputConfig.json_schema !== undefined) {
+    return outputConfig.json_schema;
+  }
+  return null;
+}
+
+export function extractOutputSchema(request: Pick<AnthropicMessagesRequest, "output_schema" | "output_config" | "response_format">): unknown | null {
+  if (request.output_schema !== undefined) {
+    return request.output_schema;
+  }
+  const fromOutputConfig = outputConfigToSchema(request.output_config);
+  if (fromOutputConfig !== null) {
+    return fromOutputConfig;
+  }
+  return outputConfigToSchema(request.response_format);
+}
+
+export function estimateAnthropicInputTokens(request: Pick<AnthropicMessagesRequest, "system" | "messages" | "tools">): number {
+  return roughTokenCount(
+    JSON.stringify({
+      system: request.system ?? null,
+      messages: request.messages,
+      tools: request.tools ?? [],
+    }),
+  );
 }
 
 export function extractLastUserText(request: AnthropicMessagesRequest): string {

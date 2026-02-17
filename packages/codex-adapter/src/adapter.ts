@@ -19,7 +19,12 @@ import {
 import { CodexInjectionUnavailableError } from "./errors.js";
 import { createStdLogger } from "./logger.js";
 import type {
+  AdapterApprovalMode,
+  AdapterApprovalRequest,
+  AdapterApprovalResponse,
   AdapterLogger,
+  AdapterSandboxMode,
+  AdapterUserInputRequest,
   CapabilityProbeReport,
   CodexAdapterOptions,
   DiagnosticDetail,
@@ -40,11 +45,21 @@ type ActiveTurn = {
   threadId: string;
   turnId: string;
   text: string;
-  capturedToolCall?: DynamicToolCall;
+  capturedToolCalls: DynamicToolCall[];
   rawItems: unknown[];
   onTextDelta?: (delta: string) => void;
   onDynamicToolCall?: (call: DynamicToolCall) => Promise<DynamicToolResult>;
-  captureFirstToolCall: boolean;
+  onRequestUserInput?: (request: AdapterUserInputRequest) => Promise<Record<string, string>>;
+  onApprovalRequest?: (request: AdapterApprovalRequest) => Promise<AdapterApprovalResponse | null>;
+  defaultUserInputAnswers: Record<string, string>;
+  approvalMode: AdapterApprovalMode;
+  shouldCaptureToolCall?: (call: DynamicToolCall) => boolean;
+  captureToolCalls: boolean;
+  maxCapturedToolCalls: number;
+  notificationFamily?: "item" | "legacy";
+  timeout: NodeJS.Timeout;
+  abortCleanup?: () => void;
+  listener?: NotificationListener;
   finished: boolean;
   resolve: (value: RunTurnResult) => void;
   reject: (reason: unknown) => void;
@@ -52,25 +67,172 @@ type ActiveTurn = {
 
 type NotificationListener = (method: string, params: unknown) => void;
 
+function notificationFamilyForMethod(method: string): "item" | "legacy" | null {
+  if (method === "item/agentMessage/delta" || method === "item/completed") {
+    return "item";
+  }
+  if (method === "codex/event/agent_message_delta" || method === "codex/event/item_completed") {
+    return "legacy";
+  }
+  return null;
+}
+
+type ResolvedAdapterOptions = Required<
+  Pick<
+    CodexAdapterOptions,
+    | "codexBin"
+    | "cwd"
+    | "model"
+    | "reasoningEffort"
+    | "requestTimeoutMs"
+    | "maxConcurrentTurns"
+    | "approvalMode"
+    | "sandboxMode"
+    | "defaultUserInputAnswers"
+  >
+> &
+  Omit<
+    CodexAdapterOptions,
+    | "codexBin"
+    | "cwd"
+    | "model"
+    | "reasoningEffort"
+    | "requestTimeoutMs"
+    | "maxConcurrentTurns"
+    | "approvalMode"
+    | "sandboxMode"
+    | "defaultUserInputAnswers"
+  >;
+
 const DEFAULT_BASE_INSTRUCTIONS = [
   "You are serving as a model backend for Claude Code through a compatibility bridge.",
+  "Never fabricate tool outputs, web results, URLs, citations, or current-event facts.",
+  "Treat tool output as authoritative: if a tool call fails, is denied, or is unavailable, explicitly say so and ask for permission/tool changes.",
   "If dynamic tools are provided by the client, use those tools when needed.",
   "Do not invoke local shell, apply_patch, or filesystem mutation tools directly.",
   "Return concise, direct answers unless a tool call is required.",
 ].join("\n");
 
+function redactProtocolValue(value: unknown): unknown {
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: value.message,
+      stack: value.stack ?? "missing-stack",
+    };
+  }
+  if (Array.isArray(value)) {
+    return value.map(redactProtocolValue);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+
+  const redacted: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const lower = key.toLowerCase();
+    if (
+      lower.includes("token")
+      || lower.includes("secret")
+      || lower.includes("authorization")
+      || lower.includes("api_key")
+      || lower.includes("apikey")
+    ) {
+      redacted[key] = "[REDACTED]";
+      continue;
+    }
+    redacted[key] = redactProtocolValue(raw);
+  }
+  return redacted;
+}
+
+function parseTurnRefs(params: unknown): { threadId?: string; turnId?: string } {
+  const record = (params && typeof params === "object") ? (params as Record<string, unknown>) : {};
+  const msg = (record.msg && typeof record.msg === "object") ? (record.msg as Record<string, unknown>) : {};
+
+  const threadIdCandidates = [
+    record.threadId,
+    record.thread_id,
+    msg.threadId,
+    msg.thread_id,
+  ];
+  const turnIdCandidates = [
+    record.turnId,
+    record.turn_id,
+    msg.turnId,
+    msg.turn_id,
+  ];
+
+  const threadId = threadIdCandidates.find((value) => typeof value === "string");
+  const turnId = turnIdCandidates.find((value) => typeof value === "string");
+  return {
+    threadId: typeof threadId === "string" ? threadId : undefined,
+    turnId: typeof turnId === "string" ? turnId : undefined,
+  };
+}
+
+function normalizeApprovalMode(mode: AdapterApprovalMode | undefined): AdapterApprovalMode {
+  return mode ?? "never";
+}
+
+function toApprovalPolicy(mode: AdapterApprovalMode): string {
+  if (mode === "always") {
+    return "always";
+  }
+  if (mode === "ask") {
+    return "on-request";
+  }
+  return "never";
+}
+
+function toThreadSandbox(mode: AdapterSandboxMode): string {
+  if (mode === "read-only") {
+    return "read-only";
+  }
+  if (mode === "workspace-write") {
+    return "workspace-write";
+  }
+  return "danger-full-access";
+}
+
+function toTurnSandboxPolicy(mode: AdapterSandboxMode, cwd: string): unknown {
+  if (mode === "read-only") {
+    return {
+      type: "readOnly",
+    };
+  }
+  if (mode === "workspace-write") {
+    return {
+      type: "workspaceWrite",
+      writableRoots: [cwd],
+    };
+  }
+  return {
+    type: "dangerFullAccess",
+  };
+}
+
+function jitterDelayMs(attempt: number): number {
+  const base = Math.min(1_500, 150 * 2 ** (attempt - 1));
+  return base + Math.floor(Math.random() * 120);
+}
+
 export class CodexAdapter {
-  private readonly options: Required<Pick<CodexAdapterOptions, "codexBin" | "model" | "reasoningEffort" | "requestTimeoutMs">> &
-    Omit<CodexAdapterOptions, "codexBin" | "model" | "reasoningEffort" | "requestTimeoutMs">;
+  private readonly options: ResolvedAdapterOptions;
 
   private readonly logger: AdapterLogger;
   private process?: ChildProcessWithoutNullStreams;
   private parser = new ContentLengthMessageParser();
   private pending = new Map<JsonRpcId, PendingRequest>();
   private listeners = new Set<NotificationListener>();
-  private activeTurn?: ActiveTurn;
-  private turnQueue: Promise<void> = Promise.resolve();
+  private activeTurns = new Map<string, ActiveTurn>();
   private initialized = false;
+  private protocolTrace: string[] = [];
+  private inFlightTurns = 0;
+  private turnSlotWaiters: Array<() => void> = [];
+  private lastCodexStderrText?: string;
+  private lastCodexStderrAt = 0;
+  private shutdownRequested = false;
 
   constructor(options: CodexAdapterOptions = {}) {
     this.options = {
@@ -78,6 +240,11 @@ export class CodexAdapter {
       model: options.model ?? "gpt-5.3-codex",
       reasoningEffort: options.reasoningEffort ?? "high",
       requestTimeoutMs: options.requestTimeoutMs ?? 90_000,
+      maxConcurrentTurns: Math.max(1, Math.min(16, options.maxConcurrentTurns ?? 4)),
+      approvalMode: normalizeApprovalMode(options.approvalMode),
+      sandboxMode: options.sandboxMode ?? "danger-full-access",
+      defaultUserInputAnswers: options.defaultUserInputAnswers ?? {},
+      appServerArgs: options.appServerArgs,
       cwd: options.cwd ?? process.cwd(),
       logger: options.logger,
     };
@@ -88,8 +255,9 @@ export class CodexAdapter {
     if (this.process) {
       return;
     }
+    this.shutdownRequested = false;
 
-    const args = [
+    const args = this.options.appServerArgs ?? [
       "-c",
       `model=\"${this.options.model}\"`,
       "-c",
@@ -115,28 +283,58 @@ export class CodexAdapter {
       try {
         const messages = this.parser.push(chunk);
         for (const message of messages) {
+          this.recordProtocolTrace("in", message);
           this.handleMessage(message);
         }
       } catch (error) {
+        this.recordProtocolTrace("parse_error", {
+          error: String(error),
+          chunk_preview: chunk.toString("utf8").slice(0, 800),
+        });
         this.logger.error("failed to parse codex protocol message", {
           error: String(error),
+          protocol_snippet: this.latestProtocolSnippet(),
         });
+        this.failAllActiveTurns(new Error(`Codex parser error: ${String(error)}`));
       }
     });
 
     this.process.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
       if (text.length > 0) {
+        const now = Date.now();
+        if (this.lastCodexStderrText === text && now - this.lastCodexStderrAt < 10_000) {
+          return;
+        }
+        this.lastCodexStderrText = text;
+        this.lastCodexStderrAt = now;
+
         if (text.includes("state db missing rollout path") || text.includes("state db record_discrepancy")) {
           this.logger.debug("codex app-server stderr", { text });
           return;
         }
-        this.logger.warn("codex app-server stderr", { text });
+
+        const forceVerboseStderr = process.env.CLAUDEX_LOG_CODEX_STDERR === "1";
+        const isErrorLine = /\berror\b/i.test(text);
+
+        if (forceVerboseStderr || isErrorLine) {
+          this.logger.warn("codex app-server stderr", { text });
+          return;
+        }
+
+        this.logger.debug("codex app-server stderr", { text });
       }
     });
 
     this.process.on("exit", (code, signal) => {
-      this.logger.warn("codex app-server exited", { code: code ?? null, signal: signal ?? null });
+      const expected = this.shutdownRequested;
+      this.shutdownRequested = false;
+      const cleanExit = code === 0 && (signal === null || signal === undefined);
+      if (expected || cleanExit) {
+        this.logger.debug("codex app-server exited", { code: code ?? null, signal: signal ?? null });
+      } else {
+        this.logger.warn("codex app-server exited", { code: code ?? null, signal: signal ?? null });
+      }
       this.initialized = false;
       this.process = undefined;
 
@@ -146,10 +344,7 @@ export class CodexAdapter {
         this.pending.delete(id);
       }
 
-      if (this.activeTurn && !this.activeTurn.finished) {
-        this.activeTurn.reject(new Error("codex app-server exited during active turn"));
-        this.activeTurn = undefined;
-      }
+      this.failAllActiveTurns(new Error("codex app-server exited during active turn"));
     });
 
     await this.initialize();
@@ -161,6 +356,7 @@ export class CodexAdapter {
     }
 
     this.logger.info("stopping codex app-server");
+    this.shutdownRequested = true;
     this.process.kill("SIGTERM");
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
@@ -178,109 +374,169 @@ export class CodexAdapter {
   }
 
   async runTurn(options: RunTurnOptions): Promise<RunTurnResult> {
-    const queuedRun = async (): Promise<RunTurnResult> => {
-      await this.start();
+    let attempt = 0;
+    const maxAttempts = 2;
 
-      if (this.activeTurn) {
-        throw new Error("Unexpected concurrent active turn while queue lock is held");
+    while (attempt < maxAttempts) {
+      attempt += 1;
+      try {
+        return await this.runTurnOnce(options);
+      } catch (error) {
+        const recoverable = this.isRecoverableTurnError(error);
+        if (!recoverable || attempt >= maxAttempts) {
+          throw error;
+        }
+
+        this.logger.warn("runTurn failed with recoverable error; restarting codex runtime once", {
+          attempt,
+          error: String(error),
+        });
+        await this.restartRuntime("run_turn_recovery");
       }
+    }
 
-      const thread = await this.startThread(options.dynamicTools ?? []);
+    throw new Error("Unreachable: runTurn attempts exhausted");
+  }
+
+  private async runTurnOnce(options: RunTurnOptions): Promise<RunTurnResult> {
+    await this.start();
+    const releaseSlot = await this.acquireTurnSlot();
+
+    try {
+      const approvalMode = normalizeApprovalMode(options.approvalMode ?? this.options.approvalMode);
+      const sandboxMode = options.sandboxMode ?? this.options.sandboxMode;
+
+      const thread = await this.startThread(options.dynamicTools ?? [], approvalMode, sandboxMode);
       const threadId = thread.thread.id as string;
 
-      const turnStarted = (await this.request("turn/start", {
-        threadId,
-        input: [
-          {
-            type: "text",
-            text: options.prompt,
-            text_elements: [],
-          },
-        ],
-        cwd: this.options.cwd,
-        approvalPolicy: "never",
-        sandboxPolicy: {
-          type: "dangerFullAccess",
+      const turnStarted = (await this.requestWithRetry(
+        "turn/start",
+        {
+          threadId,
+          input: [
+            {
+              type: "text",
+              text: options.prompt,
+              text_elements: [],
+            },
+          ],
+          cwd: this.options.cwd,
+          approvalPolicy: toApprovalPolicy(approvalMode),
+          sandboxPolicy: toTurnSandboxPolicy(sandboxMode, this.options.cwd),
+          model: this.options.model,
+          effort: this.options.reasoningEffort,
+          summary: options.summary ?? "auto",
+          outputSchema: options.outputSchema ?? null,
+          collaborationMode: options.collaborationMode ?? null,
         },
-        model: this.options.model,
-        effort: this.options.reasoningEffort,
-        summary: "auto",
-        outputSchema: null,
-        collaborationMode: null,
-      })) as { turn: { id: string } };
+        {
+          retries: 1,
+          retryOnTimeout: true,
+        },
+      )) as { turn: { id: string } };
 
       const turnId = turnStarted.turn.id;
 
       return await new Promise<RunTurnResult>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          this.logger.warn("turn timeout reached; issuing interrupt", {
+            thread_id: threadId,
+            turn_id: turnId,
+          });
+          void this.interruptTurn(threadId, turnId, "timeout");
+          this.finishTurn(turnId, new Error(`Timed out waiting for turn completion: ${turnId}`));
+        }, this.options.requestTimeoutMs);
+
+        let abortCleanup: (() => void) | undefined;
+        if (options.abortSignal) {
+          const abortHandler = () => {
+            this.logger.debug("turn abort signal received", {
+              thread_id: threadId,
+              turn_id: turnId,
+            });
+            void this.interruptTurn(threadId, turnId, "abort");
+            this.finishTurn(turnId, new Error(`Turn aborted by caller: ${turnId}`));
+          };
+
+          if (options.abortSignal.aborted) {
+            abortHandler();
+            clearTimeout(timeout);
+            reject(new Error(`Turn aborted before start: ${turnId}`));
+            return;
+          }
+
+          options.abortSignal.addEventListener("abort", abortHandler, { once: true });
+          abortCleanup = () => options.abortSignal?.removeEventListener("abort", abortHandler);
+        }
+
         const active: ActiveTurn = {
           threadId,
           turnId,
           text: "",
+          capturedToolCalls: [],
           rawItems: [],
           onTextDelta: options.onTextDelta,
           onDynamicToolCall: options.onDynamicToolCall,
-          captureFirstToolCall: options.captureFirstToolCall ?? false,
+          onRequestUserInput: options.onRequestUserInput,
+          onApprovalRequest: options.onApprovalRequest,
+          defaultUserInputAnswers: options.defaultUserInputAnswers ?? this.options.defaultUserInputAnswers,
+          approvalMode,
+          shouldCaptureToolCall: options.shouldCaptureToolCall,
+          captureToolCalls: options.captureToolCalls ?? false,
+          maxCapturedToolCalls: options.maxCapturedToolCalls ?? 1,
+          timeout,
+          abortCleanup,
           finished: false,
           resolve,
           reject,
         };
 
-        this.activeTurn = active;
-
-        const timeout = setTimeout(() => {
-          if (this.activeTurn && this.activeTurn.turnId === turnId) {
-            this.activeTurn = undefined;
-            reject(new Error(`Timed out waiting for turn completion: ${turnId}`));
-          }
-        }, this.options.requestTimeoutMs);
+        this.activeTurns.set(turnId, active);
 
         const listener: NotificationListener = (method, params) => {
-          if (!this.activeTurn || this.activeTurn.turnId !== turnId) {
+          const current = this.activeTurns.get(turnId);
+          if (!current || current.finished) {
             return;
           }
 
-          this.handleTurnNotification(this.activeTurn, method, params);
+          const refs = parseTurnRefs(params);
+          if (refs.turnId && refs.turnId !== current.turnId) {
+            return;
+          }
+          if (refs.threadId && refs.threadId !== current.threadId) {
+            return;
+          }
+
+          if (!refs.turnId && this.activeTurns.size > 1 && method.startsWith("codex/event/")) {
+            return;
+          }
+
+          this.handleTurnNotification(current, method, params);
 
           if (method === "turn/completed") {
-            clearTimeout(timeout);
-            const current = this.activeTurn;
-            if (!current) {
-              return;
-            }
-
             const status = (params as { turn?: { status?: string } }).turn?.status;
             if (status === "failed") {
               const error = (params as { turn?: { error?: unknown } }).turn?.error;
-              this.activeTurn = undefined;
-              current.finished = true;
-              current.reject(new Error(`Turn failed: ${safeJson(error)}`));
-              this.listeners.delete(listener);
+              this.finishTurn(current.turnId, new Error(`Turn failed: ${safeJson(error)}`));
               return;
             }
 
-            this.activeTurn = undefined;
-            current.finished = true;
-            current.resolve({
-              threadId,
-              turnId,
+            this.finishTurn(current.turnId, {
+              threadId: current.threadId,
+              turnId: current.turnId,
               text: current.text,
-              capturedToolCall: current.capturedToolCall,
+              capturedToolCalls: current.capturedToolCalls,
               rawItems: current.rawItems,
             });
-            this.listeners.delete(listener);
           }
         };
 
+        active.listener = listener;
         this.listeners.add(listener);
       });
-    };
-
-    const runPromise = this.turnQueue.then(queuedRun, queuedRun);
-    this.turnQueue = runPromise.then(
-      () => undefined,
-      () => undefined,
-    );
-    return await runPromise;
+    } finally {
+      releaseSlot();
+    }
   }
 
   async probeCapabilities(): Promise<CapabilityProbeReport> {
@@ -303,15 +559,23 @@ export class CodexAdapter {
         summary: "Could not read Codex ChatGPT auth tokens",
         details: String(error),
         suggested_fix: "Run `codex login` and ensure auth mode is chatgpt.",
+        raw_protocol_snippet: this.latestProtocolSnippet(),
       });
     }
 
     try {
       await this.start();
-      const modelList = (await this.request("model/list", {
-        cursor: null,
-        limit: 200,
-      })) as {
+      const modelList = (await this.requestWithRetry(
+        "model/list",
+        {
+          cursor: null,
+          limit: 200,
+        },
+        {
+          retries: 2,
+          retryOnTimeout: true,
+        },
+      )) as {
         data: Array<{
           model?: string;
           id?: string;
@@ -331,6 +595,7 @@ export class CodexAdapter {
           summary: `Model ${this.options.model} not present in Codex model/list`,
           details: safeJson(modelList),
           suggested_fix: "Upgrade Codex CLI and verify subscription access to gpt-5.3-codex.",
+          raw_protocol_snippet: this.latestProtocolSnippet(),
         });
       }
 
@@ -341,6 +606,7 @@ export class CodexAdapter {
           summary: `Reasoning effort ${this.options.reasoningEffort} not supported for model ${this.options.model}`,
           details: safeJson(match ?? {}),
           suggested_fix: "Use a supported reasoning effort or update Codex CLI.",
+          raw_protocol_snippet: this.latestProtocolSnippet(),
         });
       }
     } catch (error) {
@@ -350,6 +616,7 @@ export class CodexAdapter {
         summary: "Failed to call model/list",
         details: String(error),
         suggested_fix: "Run `codex --version`, update Codex, and re-run doctor.",
+        raw_protocol_snippet: this.latestProtocolSnippet(),
       });
     }
 
@@ -366,6 +633,7 @@ export class CodexAdapter {
           summary: "Stream probe completed but output did not contain expected marker",
           details: turn.text,
           suggested_fix: "Re-run doctor; if persistent, inspect logs for response-item compatibility issues.",
+          raw_protocol_snippet: this.latestProtocolSnippet(),
         });
       }
     } catch (error) {
@@ -375,6 +643,7 @@ export class CodexAdapter {
         summary: "Failed to run stream probe turn",
         details: String(error),
         suggested_fix: "Ensure codex app-server can start and run a normal turn.",
+        raw_protocol_snippet: this.latestProtocolSnippet(),
       });
     }
 
@@ -421,6 +690,7 @@ export class CodexAdapter {
           summary: "Dynamic tool probe turn completed without a tool-call request",
           details: toolResult.text,
           suggested_fix: "Protocol may have changed; inspect raw protocol logs and update adapter mapping.",
+          raw_protocol_snippet: this.latestProtocolSnippet(),
         });
       } else if (!dynamicToolsOk) {
         diagnostics.push({
@@ -429,6 +699,7 @@ export class CodexAdapter {
           summary: "Dynamic tool was called but final text did not confirm successful continuation",
           details: toolResult.text,
           suggested_fix: "Check dynamic tool output shape and tool result mapping.",
+          raw_protocol_snippet: this.latestProtocolSnippet(),
         });
       }
     } catch (error) {
@@ -438,6 +709,7 @@ export class CodexAdapter {
         summary: "Failed running dynamic tool probe",
         details: String(error),
         suggested_fix: "Verify Codex app-server supports dynamicTools and item/tool/call server requests.",
+        raw_protocol_snippet: this.latestProtocolSnippet(),
       });
     }
 
@@ -485,13 +757,17 @@ export class CodexAdapter {
     this.initialized = true;
   }
 
-  private async startThread(dynamicTools: CodexDynamicToolSpec[]): Promise<{ thread: { id: string } }> {
+  private async startThread(
+    dynamicTools: CodexDynamicToolSpec[],
+    approvalMode: AdapterApprovalMode,
+    sandboxMode: AdapterSandboxMode,
+  ): Promise<{ thread: { id: string } }> {
     const params: Record<string, unknown> = {
       model: this.options.model,
       modelProvider: null,
       cwd: this.options.cwd,
-      approvalPolicy: "never",
-      sandbox: "danger-full-access",
+      approvalPolicy: toApprovalPolicy(approvalMode),
+      sandbox: toThreadSandbox(sandboxMode),
       config: null,
       baseInstructions: DEFAULT_BASE_INSTRUCTIONS,
       developerInstructions: null,
@@ -502,7 +778,10 @@ export class CodexAdapter {
       experimentalRawEvents: false,
     };
 
-    return (await this.request("thread/start", params)) as { thread: { id: string } };
+    return (await this.requestWithRetry("thread/start", params, {
+      retries: 1,
+      retryOnTimeout: true,
+    })) as { thread: { id: string } };
   }
 
   private async request(method: string, params: unknown): Promise<unknown> {
@@ -519,11 +798,16 @@ export class CodexAdapter {
     };
 
     const payload = encodeContentLengthMessage(request);
+    this.recordProtocolTrace("out", request);
 
     const promise = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Timed out waiting for response to ${method}`));
+        reject(
+          new Error(
+            `Timed out waiting for response to ${method}. protocol_snippet=${this.latestProtocolSnippet() ?? "none"}`,
+          ),
+        );
       }, this.options.requestTimeoutMs);
 
       this.pending.set(id, {
@@ -538,6 +822,37 @@ export class CodexAdapter {
     return await promise;
   }
 
+  private async requestWithRetry(
+    method: string,
+    params: unknown,
+    opts: { retries: number; retryOnTimeout: boolean },
+  ): Promise<unknown> {
+    let attempt = 0;
+
+    while (true) {
+      attempt += 1;
+      try {
+        return await this.request(method, params);
+      } catch (error) {
+        const message = String(error);
+        const retryable = opts.retryOnTimeout && message.includes("Timed out waiting for response");
+        if (!retryable || attempt > opts.retries + 1) {
+          throw error;
+        }
+
+        const delay = jitterDelayMs(attempt);
+        this.logger.warn("retrying codex rpc request after transient failure", {
+          method,
+          attempt,
+          delay_ms: delay,
+          error: message,
+        });
+
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
   private handleMessage(message: JsonRpcMessage): void {
     if (isRpcSuccess(message) || isRpcFailure(message)) {
       this.handleRpcResponse(message);
@@ -546,9 +861,14 @@ export class CodexAdapter {
 
     if (isRpcRequest(message)) {
       this.handleServerRequest(message).catch((error) => {
+        this.recordProtocolTrace("handler_error", {
+          method: message.method,
+          error: String(error),
+        });
         this.logger.error("failed handling server request", {
           method: message.method,
           error: String(error),
+          protocol_snippet: this.latestProtocolSnippet(),
         });
       });
       return;
@@ -557,7 +877,9 @@ export class CodexAdapter {
     this.emitNotification(message.method, message.params);
   }
 
-  private handleRpcResponse(message: JsonRpcSuccess | { jsonrpc: "2.0"; id: JsonRpcId | null; error: { code: number; message: string; data?: unknown } }): void {
+  private handleRpcResponse(
+    message: JsonRpcSuccess | { jsonrpc: "2.0"; id: JsonRpcId | null; error: { code: number; message: string; data?: unknown } },
+  ): void {
     const pending = this.pending.get(message.id as JsonRpcId);
     if (!pending) {
       return;
@@ -593,11 +915,69 @@ export class CodexAdapter {
     }
   }
 
+  private findTurnByParams(params: unknown): ActiveTurn | undefined {
+    const refs = parseTurnRefs(params);
+    if (refs.turnId) {
+      return this.activeTurns.get(refs.turnId);
+    }
+
+    if (!refs.threadId) {
+      if (this.activeTurns.size === 1) {
+        return [...this.activeTurns.values()][0];
+      }
+      return undefined;
+    }
+
+    const candidates = [...this.activeTurns.values()].filter((turn) => turn.threadId === refs.threadId);
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+
+    return undefined;
+  }
+
+  private defaultApprovalDecision(method: AdapterApprovalRequest["method"], approvalMode: AdapterApprovalMode): AdapterApprovalResponse {
+    const allow = approvalMode === "always";
+
+    if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+      return { decision: allow ? "accept" : "decline" };
+    }
+
+    return { decision: allow ? "approved" : "denied" };
+  }
+
+  private async resolveApprovalResponse(
+    request: AdapterApprovalRequest,
+    turn: ActiveTurn | undefined,
+  ): Promise<AdapterApprovalResponse> {
+    if (turn?.onApprovalRequest) {
+      const response = await turn.onApprovalRequest(request);
+      if (response) {
+        return response;
+      }
+    }
+
+    if (turn?.approvalMode === "ask") {
+      this.logger.warn("approval requested in ask mode but no callback configured; denying", {
+        method: request.method,
+        thread_id: request.threadId ?? null,
+        turn_id: request.turnId ?? null,
+      });
+    }
+
+    return this.defaultApprovalDecision(request.method, turn?.approvalMode ?? this.options.approvalMode);
+  }
+
   private async handleServerRequest(request: JsonRpcRequest): Promise<void> {
     const send = (payload: unknown): void => {
       if (!this.process?.stdin.writable) {
         return;
       }
+      this.recordProtocolTrace("out", {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: payload,
+      });
       this.process.stdin.write(
         encodeContentLengthMessage({
           jsonrpc: "2.0",
@@ -611,6 +991,11 @@ export class CodexAdapter {
       if (!this.process?.stdin.writable) {
         return;
       }
+      this.recordProtocolTrace("out", {
+        jsonrpc: "2.0",
+        id: request.id,
+        error: { code, message, data },
+      });
       this.process.stdin.write(
         encodeContentLengthMessage({
           jsonrpc: "2.0",
@@ -631,31 +1016,46 @@ export class CodexAdapter {
         return;
       }
       case "item/tool/requestUserInput": {
-        send({ answers: {} });
+        const turn = this.findTurnByParams(request.params);
+        const userInputRequest: AdapterUserInputRequest = {
+          method: "item/tool/requestUserInput",
+          params: request.params,
+          threadId: turn?.threadId,
+          turnId: turn?.turnId,
+        };
+
+        let answers: Record<string, string> = turn?.defaultUserInputAnswers ?? this.options.defaultUserInputAnswers;
+        if (turn?.onRequestUserInput) {
+          try {
+            answers = await turn.onRequestUserInput(userInputRequest);
+          } catch (error) {
+            this.logger.warn("requestUserInput callback failed; falling back to defaults", {
+              error: String(error),
+              turn_id: turn?.turnId ?? null,
+            });
+          }
+        }
+
+        send({ answers });
         return;
       }
-      case "item/commandExecution/requestApproval": {
-        send({ decision: "decline" });
-        return;
-      }
-      case "item/fileChange/requestApproval": {
-        send({ decision: "decline" });
-        return;
-      }
-      case "execCommandApproval": {
-        send({ decision: "denied" });
-        return;
-      }
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+      case "execCommandApproval":
       case "applyPatchApproval": {
-        send({ decision: "denied" });
+        const turn = this.findTurnByParams(request.params);
+        const approvalRequest: AdapterApprovalRequest = {
+          method: request.method,
+          params: request.params,
+          threadId: turn?.threadId,
+          turnId: turn?.turnId,
+        };
+
+        const response = await this.resolveApprovalResponse(approvalRequest, turn);
+        send(response);
         return;
       }
       case "item/tool/call": {
-        if (!this.activeTurn) {
-          send({ success: false, contentItems: [{ type: "inputText", text: "No active turn." }] });
-          return;
-        }
-
         const params = request.params as {
           threadId: string;
           turnId: string;
@@ -663,6 +1063,12 @@ export class CodexAdapter {
           tool: string;
           arguments: unknown;
         };
+
+        const turn = this.activeTurns.get(params.turnId);
+        if (!turn || turn.threadId !== params.threadId) {
+          send({ success: false, contentItems: [{ type: "inputText", text: "No active turn." }] });
+          return;
+        }
 
         const call: DynamicToolCall = {
           threadId: params.threadId,
@@ -672,15 +1078,19 @@ export class CodexAdapter {
           arguments: params.arguments,
         };
 
-        this.activeTurn.rawItems.push({ type: "dynamic_tool_call_request", call });
+        turn.rawItems.push({ type: "dynamic_tool_call_request", call });
 
-        if (this.activeTurn.captureFirstToolCall && !this.activeTurn.capturedToolCall) {
-          this.activeTurn.capturedToolCall = call;
+        const shouldCapture =
+          turn.captureToolCalls
+          && (turn.shouldCaptureToolCall ? turn.shouldCaptureToolCall(call) : true);
+
+        if (shouldCapture) {
+          turn.capturedToolCalls.push(call);
         }
 
         let response: DynamicToolResult;
-        if (this.activeTurn.onDynamicToolCall) {
-          response = await this.activeTurn.onDynamicToolCall(call);
+        if (turn.onDynamicToolCall) {
+          response = await turn.onDynamicToolCall(call);
         } else {
           response = {
             success: false,
@@ -695,15 +1105,8 @@ export class CodexAdapter {
 
         send(response);
 
-        if (this.activeTurn.captureFirstToolCall && this.activeTurn.capturedToolCall) {
-          void this.request("turn/interrupt", {
-            threadId: this.activeTurn.threadId,
-            turnId: this.activeTurn.turnId,
-          }).catch((error) => {
-            this.logger.warn("turn/interrupt failed after tool-call capture", {
-              error: String(error),
-            });
-          });
+        if (shouldCapture && turn.capturedToolCalls.length >= turn.maxCapturedToolCalls) {
+          void this.interruptTurn(turn.threadId, turn.turnId, "capture-limit");
         }
 
         return;
@@ -719,6 +1122,15 @@ export class CodexAdapter {
   }
 
   private handleTurnNotification(active: ActiveTurn, method: string, params: unknown): void {
+    const family = notificationFamilyForMethod(method);
+    if (family) {
+      if (!active.notificationFamily) {
+        active.notificationFamily = family;
+      } else if (active.notificationFamily !== family) {
+        return;
+      }
+    }
+
     if (method === "item/agentMessage/delta") {
       const payload = params as { threadId?: string; turnId?: string; delta?: string };
       if (payload.threadId === active.threadId && payload.turnId === active.turnId && typeof payload.delta === "string") {
@@ -814,5 +1226,138 @@ export class CodexAdapter {
       chatgptAccountId,
       chatgptPlanType: null,
     };
+  }
+
+  private recordProtocolTrace(direction: "in" | "out" | "parse_error" | "handler_error", payload: unknown): void {
+    const entry = {
+      ts: new Date().toISOString(),
+      direction,
+      payload: redactProtocolValue(payload),
+    };
+    this.protocolTrace.push(safeJson(entry));
+    if (this.protocolTrace.length > 120) {
+      this.protocolTrace.splice(0, this.protocolTrace.length - 120);
+    }
+  }
+
+  private latestProtocolSnippet(): string | undefined {
+    if (this.protocolTrace.length === 0) {
+      return undefined;
+    }
+    return this.protocolTrace.slice(-12).join("\n");
+  }
+
+  private async acquireTurnSlot(): Promise<() => void> {
+    if (this.inFlightTurns < this.options.maxConcurrentTurns) {
+      this.inFlightTurns += 1;
+      let released = false;
+      return () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        this.releaseTurnSlot();
+      };
+    }
+
+    await new Promise<void>((resolve) => {
+      this.turnSlotWaiters.push(resolve);
+    });
+
+    this.inFlightTurns += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.releaseTurnSlot();
+    };
+  }
+
+  private releaseTurnSlot(): void {
+    this.inFlightTurns = Math.max(0, this.inFlightTurns - 1);
+    const next = this.turnSlotWaiters.shift();
+    if (next) {
+      next();
+    }
+  }
+
+  private isRecoverableTurnError(error: unknown): boolean {
+    const message = String(error);
+    return (
+      message.includes("Timed out waiting for turn completion")
+      || message.includes("codex app-server exited during active turn")
+      || message.includes("Cannot send request; codex app-server stdin is not writable")
+    );
+  }
+
+  private async restartRuntime(reason: string): Promise<void> {
+    this.logger.warn("restarting codex runtime", { reason });
+    await this.stop().catch((error) => {
+      this.logger.warn("failed stopping codex runtime during restart", {
+        reason,
+        error: String(error),
+      });
+    });
+    await this.start();
+  }
+
+  private async interruptTurn(threadId: string, turnId: string, reason: string): Promise<void> {
+    try {
+      await this.requestWithRetry(
+        "turn/interrupt",
+        {
+          threadId,
+          turnId,
+          reason,
+        },
+        {
+          retries: 0,
+          retryOnTimeout: false,
+        },
+      );
+    } catch (error) {
+      const details = {
+        thread_id: threadId,
+        turn_id: turnId,
+        reason,
+        error: String(error),
+      };
+      if (reason === "abort") {
+        this.logger.debug("turn/interrupt failed", details);
+      } else {
+        this.logger.warn("turn/interrupt failed", details);
+      }
+    }
+  }
+
+  private finishTurn(turnId: string, resultOrError: RunTurnResult | Error): void {
+    const active = this.activeTurns.get(turnId);
+    if (!active || active.finished) {
+      return;
+    }
+
+    active.finished = true;
+    clearTimeout(active.timeout);
+    active.abortCleanup?.();
+    if (active.listener) {
+      this.listeners.delete(active.listener);
+    }
+    this.activeTurns.delete(turnId);
+
+    if (resultOrError instanceof Error) {
+      active.reject(resultOrError);
+      return;
+    }
+
+    active.resolve(resultOrError);
+  }
+
+  private failAllActiveTurns(error: Error): void {
+    const turnIds = [...this.activeTurns.keys()];
+    for (const turnId of turnIds) {
+      this.finishTurn(turnId, error);
+    }
   }
 }

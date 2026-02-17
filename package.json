@@ -13,7 +13,8 @@
     "claudex": "node packages/claudex-cli/dist/index.js",
     "dev": "npm run -w @claudex/claudex-cli dev",
     "lint": "npm run lint --workspaces --if-present",
-    "test": "npm run -w @claudex/protocol-codex test && npm run -w @claudex/protocol-anthropic test && npm run -w @claudex/e2e test",
+    "test": "npm run -w @claudex/protocol-codex test && npm run -w @claudex/protocol-anthropic test && npm run -w @claudex/codex-adapter test && npm run -w @claudex/claudex-gateway test && npm run -w @claudex/e2e test",
+    "test:codex-proof": "npm run -w @claudex/codex-adapter build && npm run -w @claudex/claudex-gateway build && npm run -w @claudex/e2e build && CLAUDEX_LIVE_PROOF=1 npm run -w @claudex/e2e test:codex-proof",
     "doctor": "npm run -w @claudex/claudex-cli build && node packages/claudex-cli/dist/index.js doctor --engine codex"
   },
   "devDependencies": {

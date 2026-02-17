@@ -4,9 +4,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/**/*.test.js"
+    "test": "node --test dist/**/*.test.js",
+    "test:codex-proof": "node --test dist/**/codex-proof.test.js"
   },
   "dependencies": {
-    "@claudex/claudex-cli": "0.1.0"
+    "@claudex/claudex-cli": "0.1.0",
+    "@claudex/claudex-gateway": "0.1.0"
   }
 }

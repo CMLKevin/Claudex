@@ -67,8 +67,19 @@ export function encodeContentLengthMessage(payload: JsonRpcMessage): Buffer {
 
 export class ContentLengthMessageParser {
   private buffer = Buffer.alloc(0);
+  private readonly maxBufferBytes: number;
+
+  constructor(maxBufferBytes = 8 * 1024 * 1024) {
+    this.maxBufferBytes = maxBufferBytes;
+  }
 
   push(chunk: Buffer): JsonRpcMessage[] {
+    const nextSize = this.buffer.byteLength + chunk.byteLength;
+    if (nextSize > this.maxBufferBytes) {
+      this.buffer = Buffer.alloc(0);
+      throw new Error(`JSON-RPC parser buffer exceeded limit (${this.maxBufferBytes} bytes)`);
+    }
+
     this.buffer = Buffer.concat([this.buffer, chunk]);
     const out: JsonRpcMessage[] = [];
 
